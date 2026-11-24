@@ -26,17 +26,32 @@
  * Changes from Rev 2 firmware:
  *   - PWM channel 2 / POLA2 / GPIO19 ALT5 removed; DUTY = exact 50 %
  *   - Phase tag = direction of the last LEFT_FB edge before the DRDY timestamp
- *     (replaces pwm1_level() + DRDY_MAX_AGE_US)
- *   - Excitation frequency is a runtime parameter (argv[2]); all timing
- *     constants are derived from it and the configuration is refused when
- *     DELAY + conversion does not fit the half period
+ *   - Excitation frequency is a runtime parameter (argv[2])
  *   - Channel switch commits selected_channel only after MODE4 verified
  *   - stdout CSV, stderr stats, TCP server and temperature read moved to a
- *     non-realtime I/O thread; the acquisition loop never blocks on I/O
- *   - Start-up refuses when the kernel PWM driver or the audio driver owns
- *     the PWM block, or when GPIO18 is already claimed; periodic register
- *     self-check stops the program if the PWM setup changes underneath it
- *   - Dropped kernel events are counted exactly via line_seqno
+ *     non-realtime I/O thread
+ *   - Start-up environment checks, periodic PWM register self-check
+ *   - Dropped kernel events are counted via line_seqno
+ *
+ * Review fixes (this revision):
+ *   1. ADC stall detection (consecutive DRDY timeouts / tag failures) with
+ *      automatic configuration restore; TCP answers STALE when no valid
+ *      report has been published for tm.stale_us
+ *   2. After a failed channel switch the MUX state is treated as unknown:
+ *      nothing is accumulated until the full configuration is verified again
+ *   3. drdy_drain() keeps drdy_seqno_last in step (no false drdy_drop counts)
+ *   4. TCP #deg? / #vol? return the LPF (+fit +offset) values again
+ *   5. report_lock uses priority inheritance
+ *   6. The acquisition loop no longer writes to stderr: messages go through
+ *      a lock-free ring and are printed by the I/O thread
+ *   7. Late-read check also uses a time deadline; RT priority 40 (below the
+ *      kernel IRQ threads at 50)
+ *   8. Device-tree checks resolve the node through __symbols__; a missing
+ *      node is reported instead of silently passing
+ *   9. ADC start-up messages go to stderr (stdout is CSV only)
+ *  10. A fault exit returns EXIT_FAILURE
+ *  11. SIGPIPE ignored, SIGHUP handled; arguments validated; poll errors
+ *      on the GPIO event fds are fatal instead of spinning
  */
 
 #define _GNU_SOURCE
@@ -52,6 +67,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +102,9 @@
 #define ADS_GAIN_NUM    1LL
 #define ADS_GAIN_DEN    1LL
 #endif
+#if !defined(ADS_GAIN_NUM) || !defined(ADS_GAIN_DEN)
+#error "ADS_GAIN_CODE overridden: define ADS_GAIN_NUM and ADS_GAIN_DEN as well"
+#endif
 
 /*
  * MODE1.DELAY[3:0] – settling delay inserted by the ADC after the START edge.
@@ -115,7 +134,10 @@
 
 #define ADS_CONV_US             129U   /* conversion time incl. overhead, 40 kSPS sinc5 (measured) */
 #define DT_MIN_SLACK_US          60U   /* DRDY cannot come earlier than DELAY + this */
-#define RDATA_MARGIN_US          40U   /* DRDY must land this far before the next edge */
+#define RDATA_MARGIN_US          40U   /* DRDY / RDATA must finish this far before the deadline */
+
+#define RT_PRIORITY              40    /* below the kernel IRQ threads (SCHED_FIFO 50) */
+#define IO_THREAD_STACK_BYTES (256U * 1024U)
 
 #define POLL_PERIOD_MS            3
 #define EDGE_RING_SIZE           16U
@@ -133,6 +155,18 @@
 #define MUX_SETTLE_PAIRS         1U   /* pairs discarded right after a MUX change */
 #define MUX_WRITE_RETRIES        3U
 #define WARMUP_PAIRS            20U
+
+/* ADC health supervision */
+#define ADC_STALL_TIMEOUTS              10U        /* consecutive DRDY timeout periods */
+#define ADC_STALL_TAG_FAILS             50U        /* consecutive phase-tag failures */
+#define ADC_RESTORE_MIN_INTERVAL_US 500000ULL      /* at most one stall restore per 0.5 s */
+#define ADC_RETRY_BACKOFF_US        100000ULL      /* after a failed restore */
+#define ADS_RESET_SETTLE_US           1000U
+#define STALE_MIN_US               1000000ULL      /* TCP answers STALE after this (or 5 cycles) */
+
+/* Deferred log ring (acquisition thread -> I/O thread) */
+#define LOG_RING_SIZE           64U
+#define LOG_MSG_LEN            200U
 
 #define TCP_MAX_CLIENTS        8
 #define TCP_RX_BUFFER_SIZE    128
@@ -204,6 +238,8 @@
 /* 1 degree = 400 mV = 400 uV/mdeg */
 #define SENSOR_UV_PER_MDEG 400.0
 
+#define DT_ROOT            "/proc/device-tree"
+
 /* Final angle offset correction [mdeg]. */
 static double offset_ch1 = 0.0;
 static double offset_ch2 = 0.0;
@@ -243,6 +279,7 @@ struct timing {
     uint64_t dt_min_us;        /* accepted DRDY - edge distance */
     uint64_t dt_max_us;
     uint64_t drdy_timeout_us;
+    uint64_t stale_us;         /* no report for this long -> TCP answers STALE */
 };
 
 struct edge {
@@ -253,10 +290,12 @@ struct edge {
 /* Everything the I/O thread needs for one report line. */
 struct report_snapshot {
     uint64_t seq;
+    uint64_t publish_us;                   /* CLOCK_MONOTONIC at publication */
     double elapsed_s;
     int64_t ch1_high, ch1_low, ch2_high, ch2_low;
     int32_t ch1_uv, ch2_uv;
     double ch1_mdeg, ch2_mdeg;             /* raw, this report only */
+    double ch1_lpf_uv, ch2_lpf_uv;         /* LPF output [uV] */
     double ch1_lpf_mdeg, ch2_lpf_mdeg;     /* LPF + 5th-order fit */
     uint32_t ch1_count, ch2_count;
     uint32_t ch1_accepted, ch2_accepted;
@@ -264,6 +303,7 @@ struct report_snapshot {
     uint32_t ch2_spike_edge, ch2_spike_reject, ch2_spike_fallback;
     uint64_t missed, drdy_timeout, tag_fail, late_read, rdata_fail, unpaired;
     uint64_t mux_retry, mux_reset, switch_fail, edge_dropped, drdy_dropped;
+    uint64_t adc_stall, adc_restore, adc_restore_fail;
 };
 
 struct tcp_client {
@@ -301,7 +341,7 @@ static unsigned int edge_count;
 static uint32_t edge_seqno_last;
 static uint32_t drdy_seqno_last;
 
-static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t report_lock;
 static struct report_snapshot report_shared;
 
 /* diagnostics (acquisition thread only; published through the snapshot) */
@@ -316,6 +356,16 @@ static uint64_t dbg_switch_fail = 0;
 static uint64_t dbg_edge_dropped = 0;
 static uint64_t dbg_drdy_dropped = 0;
 static uint64_t dbg_pairs_ok = 0;
+static uint64_t dbg_adc_stall = 0;
+static uint64_t dbg_adc_restore = 0;
+static uint64_t dbg_adc_restore_fail = 0;
+
+/* ADC health state (acquisition thread only) */
+static int adc_unknown;                 /* configuration / MUX not verified */
+static uint64_t adc_retry_at;           /* earliest time for the next restore */
+static uint64_t adc_last_restore_us;
+static unsigned int stall_timeouts;
+static unsigned int stall_tag_fails;
 
 static const unsigned int ads_delay_us[8] = { 0, 50, 59, 67, 85, 119, 189, 328 };
 
@@ -335,6 +385,59 @@ static uint64_t monotonic_us(void)
 static void peripheral_barrier(void)
 {
     __sync_synchronize();
+}
+
+/* ------------------------------------------------------------------ */
+/* Deferred logging: the acquisition thread never writes to stderr     */
+/* ------------------------------------------------------------------ */
+
+static char log_ring[LOG_RING_SIZE][LOG_MSG_LEN];
+static unsigned int log_head;       /* written by the acquisition thread */
+static unsigned int log_tail;       /* written by the I/O thread */
+static unsigned int log_lost;
+static int log_deferred;            /* main thread only: 0 = print directly */
+
+static void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/*
+ * Single producer (main / acquisition thread). Before the I/O thread runs
+ * (start-up) and after it is joined (shutdown) messages go straight to
+ * stderr; in between they are queued and printed by the I/O thread.
+ */
+static void rt_log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+
+    if (!log_deferred) {
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+        return;
+    }
+
+    unsigned int head = log_head;
+    unsigned int next = (head + 1U) % LOG_RING_SIZE;
+    if (next == __atomic_load_n(&log_tail, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&log_lost, 1U, __ATOMIC_RELAXED);
+    } else {
+        vsnprintf(log_ring[head], LOG_MSG_LEN, fmt, ap);
+        __atomic_store_n(&log_head, next, __ATOMIC_RELEASE);
+    }
+    va_end(ap);
+}
+
+/* Single consumer (I/O thread, or main after the join). */
+static void log_drain(void)
+{
+    unsigned int tail = log_tail;
+    while (tail != __atomic_load_n(&log_head, __ATOMIC_ACQUIRE)) {
+        fputs(log_ring[tail], stderr);
+        tail = (tail + 1U) % LOG_RING_SIZE;
+        __atomic_store_n(&log_tail, tail, __ATOMIC_RELEASE);
+    }
+    unsigned int lost = __atomic_exchange_n(&log_lost, 0U, __ATOMIC_RELAXED);
+    if (lost != 0U)
+        fprintf(stderr, "[log] %u messages dropped (ring full)\n", lost);
 }
 
 /* ------------------------------------------------------------------ */
@@ -385,6 +488,12 @@ static int timing_init(unsigned int freq_hz, unsigned int delay_code)
     tm.drdy_timeout_us = tm.half_us * 6U;
     if (tm.drdy_timeout_us < 3000ULL)
         tm.drdy_timeout_us = 3000ULL;
+
+    /* One CH1+CH2 cycle; a report older than 5 cycles (min 1 s) is stale. */
+    uint64_t cycle_us = 2ULL * (CHANNEL_BATCH_PAIRS + MUX_SETTLE_PAIRS) * 2ULL * tm.half_us;
+    tm.stale_us = cycle_us * 5ULL;
+    if (tm.stale_us < STALE_MIN_US)
+        tm.stale_us = STALE_MIN_US;
     return 0;
 }
 
@@ -514,29 +623,82 @@ static int excitation_ok(void)
 /* Start-up environment checks                                         */
 /* ------------------------------------------------------------------ */
 
-static int dt_status_is_okay(const char *path)
+/* 1 = node exists and is enabled, 0 = disabled, -1 = node not found. */
+static int dt_node_enabled(const char *node_path)
 {
+    char path[320];
     char buffer[16] = {0};
+
+    snprintf(path, sizeof(path), DT_ROOT "%s", node_path);
+    if (access(path, F_OK) != 0)
+        return -1;
+
+    snprintf(path, sizeof(path), DT_ROOT "%s/status", node_path);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
-        return 0;                   /* node absent -> treated as disabled */
+        return 1;                   /* no status property = enabled */
     ssize_t n = read(fd, buffer, sizeof(buffer) - 1U);
     close(fd);
-    return n > 0 && strncmp(buffer, "okay", 4) == 0;
+    return n > 0 && strncmp(buffer, "ok", 2) == 0;
+}
+
+/*
+ * Resolve a device-tree label through __symbols__ (the node path differs
+ * between kernel versions), fall back to a fixed path.
+ */
+static int dt_symbol_enabled(const char *symbol, const char *fallback_node)
+{
+    char path[128];
+    char node[256] = {0};
+
+    snprintf(path, sizeof(path), DT_ROOT "/__symbols__/%s", symbol);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, node, sizeof(node) - 1U);
+        close(fd);
+        if (n > 0 && node[0] == '/') {
+            int rc = dt_node_enabled(node);
+            if (rc >= 0)
+                return rc;
+        }
+    }
+    return dt_node_enabled(fallback_node);
+}
+
+static int cmdline_contains(const char *needle)
+{
+    char buffer[2048] = {0};
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, buffer, sizeof(buffer) - 1U);
+    close(fd);
+    return n > 0 && strstr(buffer, needle) != NULL;
 }
 
 static int check_environment(void)
 {
-    if (dt_status_is_okay("/proc/device-tree/soc/pwm@7e20c000/status")) {
+    int pwm = dt_symbol_enabled("pwm", "/soc/pwm@7e20c000");
+    if (pwm > 0) {
         fprintf(stderr, "refusing to start: the kernel PWM driver is enabled "
                         "(dtoverlay=pwm*) and would fight over the PWM block\n");
         return -1;
     }
-    if (dt_status_is_okay("/proc/device-tree/soc/audio/status")) {
+
+    int audio = dt_symbol_enabled("audio", "/soc/audio");
+    if (audio > 0) {
         fprintf(stderr, "refusing to start: dtparam=audio=on - the audio driver "
                         "reprograms the PWM clock. Set dtparam=audio=off in config.txt\n");
         return -1;
     }
+    if (audio < 0)
+        fprintf(stderr, "note: audio device-tree node not found; the audio check could "
+                        "not be done, relying on the runtime PWM self-check\n");
+
+    /* Newer kernels switch the headphone jack through the command line. */
+    if (cmdline_contains("snd_bcm2835.enable_headphones=1"))
+        fprintf(stderr, "warning: headphone audio is enabled on the kernel command line; "
+                        "playing audio will reprogram the PWM clock and stop this program\n");
     return 0;
 }
 
@@ -606,15 +768,16 @@ static void deselect_cs(void)
     (void)gpio_set(&chip_select, 0x3ULL);
 }
 
-/* Drop any queued DRDY events (used at start and after a MUX change). */
+/*
+ * Drop any queued DRDY events (used at start, after a MUX change and after
+ * a restore). drdy.fd is O_NONBLOCK. The sequence number is kept in step so
+ * that deliberately discarded events are not counted as kernel drops.
+ */
 static void drdy_drain(void)
 {
     struct gpio_v2_line_event ev;
-    int flags = fcntl(drdy.fd, F_GETFL);
-    fcntl(drdy.fd, F_SETFL, flags | O_NONBLOCK);
     while (read(drdy.fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
-        ;
-    fcntl(drdy.fd, F_SETFL, flags);
+        drdy_seqno_last = ev.line_seqno;
 }
 
 /* ------------------------------------------------------------------ */
@@ -671,7 +834,7 @@ static int tag_phase(uint64_t drdy_us, int *high)
 /*
  * Wait for events on LEFT_FB and DRDY.
  * Returns 1 with the DRDY timestamp, 0 when only edges arrived or the poll
- * was interrupted, -1 on poll timeout.
+ * was interrupted, -1 on poll timeout, -2 on a fatal fd error.
  */
 static int wait_events(uint64_t *drdy_us)
 {
@@ -681,9 +844,11 @@ static int wait_events(uint64_t *drdy_us)
     };
     int rc = poll(pfd, 2, POLL_PERIOD_MS);
     if (rc < 0)
-        return 0;
+        return errno == EINTR ? 0 : -2;
     if (rc == 0)
         return -1;
+    if ((pfd[0].revents | pfd[1].revents) & (POLLERR | POLLHUP | POLLNVAL))
+        return -2;
 
     if (pfd[0].revents & POLLIN)
         edge_drain();
@@ -711,7 +876,7 @@ static int drdy_pending(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* ADS125H02 SPI (unchanged from Rev 2)                                */
+/* ADS125H02 SPI                                                       */
 /* ------------------------------------------------------------------ */
 
 static uint8_t ads_crc8(const uint8_t *data, size_t len)
@@ -792,12 +957,12 @@ static int ads_write_verify(uint8_t address, uint8_t value, const char *name)
 {
     uint8_t rb = 0;
     if (ads_write_reg(address, value) < 0) {
-        fprintf(stderr, "ADS %s write failed\n", name);
+        rt_log("ADS %s write failed\n", name);
         return -1;
     }
     if (ads_read_reg(address, &rb) < 0 || rb != value) {
-        fprintf(stderr, "ADS %s verify failed (expected=0x%02X actual=0x%02X)\n",
-                name, value, rb);
+        rt_log("ADS %s verify failed (expected=0x%02X actual=0x%02X)\n",
+               name, value, rb);
         return -1;
     }
     return 0;
@@ -857,14 +1022,15 @@ static int ads_init(unsigned int channel)
         fprintf(stderr, "ADS ID read failed (ID=0x%02X)\n", id);
         return -1;
     }
-    printf("ADS ID=0x%02X\n", id);
+    fprintf(stderr, "ADS ID=0x%02X\n", id);     /* stderr: stdout is CSV only */
 
     if (ads_configure(channel) < 0)
         return -1;
 
-    printf("ADS MODE0=0x%02X MODE1=0x%02X (pulse, DELAY code %u) REF=0x%02X GAIN code 0x%X\n",
-           ADS_MODE0_40000SPS, ADS_MODE1_VALUE, ADS_DELAY_CODE,
-           ADS_REF_VALUE, ADS_GAIN_CODE);
+    fprintf(stderr,
+            "ADS MODE0=0x%02X MODE1=0x%02X (pulse, DELAY code %u) REF=0x%02X GAIN code 0x%X\n",
+            ADS_MODE0_40000SPS, ADS_MODE1_VALUE, ADS_DELAY_CODE,
+            ADS_REF_VALUE, ADS_GAIN_CODE);
     return 0;
 }
 
@@ -883,14 +1049,44 @@ static int ads_select_channel(unsigned int channel)
     }
 
     dbg_mux_reset_fallback++;
-    fprintf(stderr, "MODE4 write failed %u times; RESET + reconfigure (fallback #%llu)\n",
-            MUX_WRITE_RETRIES, (unsigned long long)dbg_mux_reset_fallback);
+    rt_log("MODE4 write failed %u times; RESET + reconfigure (fallback #%llu)\n",
+           MUX_WRITE_RETRIES, (unsigned long long)dbg_mux_reset_fallback);
 
     deselect_cs();
     if (ads_command(ADS_CMD_RESET) < 0)
         return -1;
-    usleep(1000);
+    usleep(ADS_RESET_SETTLE_US);
     return ads_configure(channel);
+}
+
+/*
+ * Bring the ADC back to a fully verified configuration on `channel`.
+ * First try to rewrite/verify every register; if that fails, RESET and
+ * configure from scratch.
+ */
+static int adc_restore(unsigned int channel)
+{
+    if (ads_configure(channel) == 0)
+        return 0;
+
+    deselect_cs();
+    if (ads_command(ADS_CMD_RESET) < 0)
+        return -1;
+    usleep(ADS_RESET_SETTLE_US);
+    return ads_configure(channel);
+}
+
+/* Too many consecutive timeouts / tag failures: schedule a restore. */
+static void adc_note_stall(const char *reason)
+{
+    uint64_t t = monotonic_us();
+    if (adc_unknown || t - adc_last_restore_us < ADC_RESTORE_MIN_INTERVAL_US)
+        return;
+    dbg_adc_stall++;
+    adc_unknown = 1;
+    adc_retry_at = t;
+    rt_log("[ADC] stall detected (%s) count=%llu -> restoring configuration\n",
+           reason, (unsigned long long)dbg_adc_stall);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1104,8 +1300,14 @@ static void send_all_nonblocking(int fd, const char *buffer, size_t length)
     }
 }
 
+/*
+ * #deg? : LPF + 5th-order fit + offset [mdeg]   (same as the previous firmware)
+ * #vol? : LPF output [mV]
+ * NODATA before the first report, STALE when acquisition has stopped
+ * producing valid reports.
+ */
 static void handle_tcp_command(int fd, const char *command,
-                               const struct report_snapshot *s)
+                               const struct report_snapshot *s, int stale)
 {
     char response[160];
     int length;
@@ -1113,17 +1315,24 @@ static void handle_tcp_command(int fd, const char *command,
     if (command[0] == '\0')
         return;
 
+    int is_deg = strcmp(command, "#deg?") == 0;
+    int is_vol = strcmp(command, "#vol?") == 0;
+
     if (strcmp(command, "quit") == 0 || strcmp(command, "exit") == 0) {
         length = snprintf(response, sizeof(response), "BYE\r\n");
-    } else if (s->seq == 0U && (strcmp(command, "#deg?") == 0 || strcmp(command, "#vol?") == 0)) {
+    } else if ((is_deg || is_vol) && s->seq == 0U) {
         length = snprintf(response, sizeof(response), "NODATA\r\n");
-    } else if (strcmp(command, "#deg?") == 0) {
+    } else if ((is_deg || is_vol) && stale) {
+        length = snprintf(response, sizeof(response), "STALE\r\n");
+    } else if (is_deg) {
         length = snprintf(response, sizeof(response),
-                          "CH1=%.3f mdeg,CH2=%.3f mdeg\r\n", s->ch1_mdeg, s->ch2_mdeg);
-    } else if (strcmp(command, "#vol?") == 0) {
+                          "CH1=%.3f mdeg,CH2=%.3f mdeg\r\n",
+                          s->ch1_lpf_mdeg + offset_ch1,
+                          s->ch2_lpf_mdeg + offset_ch2);
+    } else if (is_vol) {
         length = snprintf(response, sizeof(response),
                           "CH1=%.6f mV,CH2=%.6f mV\r\n",
-                          s->ch1_uv / 1000.0, s->ch2_uv / 1000.0);
+                          s->ch1_lpf_uv / 1000.0, s->ch2_lpf_uv / 1000.0);
     } else {
         length = snprintf(response, sizeof(response), "ERR\r\n");
     }
@@ -1132,7 +1341,8 @@ static void handle_tcp_command(int fd, const char *command,
         send_all_nonblocking(fd, response, (size_t)length);
 }
 
-static void service_tcp_clients(struct io_state *io, const struct report_snapshot *s)
+static void service_tcp_clients(struct io_state *io,
+                                const struct report_snapshot *s, int stale)
 {
     for (;;) {
         struct sockaddr_in peer;
@@ -1194,7 +1404,7 @@ static void service_tcp_clients(struct io_state *io, const struct report_snapsho
                 if (c == '\r' || c == '\n') {
                     if (client->used > 0U) {
                         client->rx[client->used] = '\0';
-                        handle_tcp_command(client->fd, client->rx, s);
+                        handle_tcp_command(client->fd, client->rx, s, stale);
                         if (strcmp(client->rx, "quit") == 0 ||
                             strcmp(client->rx, "exit") == 0) {
                             close_tcp_client(client);
@@ -1220,7 +1430,8 @@ static void service_tcp_clients(struct io_state *io, const struct report_snapsho
 }
 
 /* ------------------------------------------------------------------ */
-/* I/O thread: CSV, stats, temperature, TCP. Never touches the ADC.    */
+/* I/O thread: CSV, stats, log ring, temperature, TCP.                 */
+/* Never touches the ADC.                                              */
 /* ------------------------------------------------------------------ */
 
 static void *io_thread_main(void *arg)
@@ -1230,9 +1441,13 @@ static void *io_thread_main(void *arg)
     double temp_lpf_mC = -1.0;
     double last_elapsed_s = 0.0;
     int temp_lpf_initialized = 0;
+    int csv_ok = 1;
+    uint64_t io_start_us = monotonic_us();
+    uint64_t last_stale_warn_us = 0;
 
     while (running) {
         usleep(IO_TICK_US);
+        log_drain();
 
         struct report_snapshot s;
         pthread_mutex_lock(&report_lock);
@@ -1255,24 +1470,30 @@ static void *io_thread_main(void *arg)
                 }
             }
 
-            printf("%.3f,%d,%.1f,"
-                   "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
-                   "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
-                   "%u,%u,%u,%u,%u,%u,%u,%u\n",
-                   s.elapsed_s, board_temp_mC,
-                   temp_lpf_initialized ? temp_lpf_mC : -1.0,
-                   (long long)s.ch1_high, (long long)s.ch1_low, (long)s.ch1_uv,
-                   s.ch1_mdeg, s.ch1_lpf_mdeg, s.ch1_lpf_mdeg + offset_ch1,
-                   (long long)s.ch2_high, (long long)s.ch2_low, (long)s.ch2_uv,
-                   s.ch2_mdeg, s.ch2_lpf_mdeg, s.ch2_lpf_mdeg + offset_ch2,
-                   s.ch1_spike_edge, s.ch1_spike_reject, s.ch1_spike_fallback, s.ch1_accepted,
-                   s.ch2_spike_edge, s.ch2_spike_reject, s.ch2_spike_fallback, s.ch2_accepted);
-            fflush(stdout);
+            if (csv_ok) {
+                int rc = printf("%.3f,%d,%.1f,"
+                       "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
+                       "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
+                       "%u,%u,%u,%u,%u,%u,%u,%u\n",
+                       s.elapsed_s, board_temp_mC,
+                       temp_lpf_initialized ? temp_lpf_mC : -1.0,
+                       (long long)s.ch1_high, (long long)s.ch1_low, (long)s.ch1_uv,
+                       s.ch1_mdeg, s.ch1_lpf_mdeg, s.ch1_lpf_mdeg + offset_ch1,
+                       (long long)s.ch2_high, (long long)s.ch2_low, (long)s.ch2_uv,
+                       s.ch2_mdeg, s.ch2_lpf_mdeg, s.ch2_lpf_mdeg + offset_ch2,
+                       s.ch1_spike_edge, s.ch1_spike_reject, s.ch1_spike_fallback, s.ch1_accepted,
+                       s.ch2_spike_edge, s.ch2_spike_reject, s.ch2_spike_fallback, s.ch2_accepted);
+                if (rc < 0 || fflush(stdout) != 0) {
+                    csv_ok = 0;     /* SIGPIPE is ignored: keep measuring, TCP still works */
+                    fprintf(stderr, "stdout closed (%s); CSV output stopped\n", strerror(errno));
+                }
+            }
 
             fprintf(stderr,
                     "samples: CH1=%u acc=%u rej=%u | CH2=%u acc=%u rej=%u | "
                     "missed=%llu drdy_to=%llu tag_fail=%llu late=%llu rdata=%llu unpaired=%llu "
-                    "mux_retry=%llu mux_reset=%llu switch_fail=%llu edge_drop=%llu drdy_drop=%llu\n",
+                    "mux_retry=%llu mux_reset=%llu switch_fail=%llu edge_drop=%llu drdy_drop=%llu "
+                    "adc_stall=%llu adc_restore=%llu adc_restore_fail=%llu\n",
                     s.ch1_count, s.ch1_accepted, s.ch1_spike_reject,
                     s.ch2_count, s.ch2_accepted, s.ch2_spike_reject,
                     (unsigned long long)s.missed, (unsigned long long)s.drdy_timeout,
@@ -1280,12 +1501,27 @@ static void *io_thread_main(void *arg)
                     (unsigned long long)s.rdata_fail, (unsigned long long)s.unpaired,
                     (unsigned long long)s.mux_retry, (unsigned long long)s.mux_reset,
                     (unsigned long long)s.switch_fail, (unsigned long long)s.edge_dropped,
-                    (unsigned long long)s.drdy_dropped);
+                    (unsigned long long)s.drdy_dropped,
+                    (unsigned long long)s.adc_stall, (unsigned long long)s.adc_restore,
+                    (unsigned long long)s.adc_restore_fail);
+        }
+
+        /* Staleness: no valid report for tm.stale_us (also before the first one). */
+        uint64_t now = monotonic_us();
+        uint64_t ref_us = s.seq != 0U ? s.publish_us : io_start_us;
+        uint64_t age_us = now > ref_us ? now - ref_us : 0U;
+        int stale = age_us > tm.stale_us;
+        if (stale && now - last_stale_warn_us >= 1000000ULL) {
+            last_stale_warn_us = now;
+            fprintf(stderr, "[STALE] no valid report for %.1f s\n",
+                    (double)age_us / 1000000.0);
         }
 
         if (io->server_fd >= 0)
-            service_tcp_clients(io, &s);
+            service_tcp_clients(io, &s, stale);
     }
+
+    log_drain();
     return NULL;
 }
 
@@ -1308,11 +1544,24 @@ static void cleanup(void)
 
 static void try_realtime(void)
 {
-    struct sched_param sp = { .sched_priority = 50 };
+    struct sched_param sp = { .sched_priority = RT_PRIORITY };
     if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0)
         fprintf(stderr, "SCHED_FIFO not available (%s); continuing\n", strerror(errno));
     if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0)
         fprintf(stderr, "mlockall failed (%s); continuing\n", strerror(errno));
+}
+
+/* Priority inheritance: the I/O thread must not stall the acquisition thread. */
+static int report_lock_init(void)
+{
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0)
+        return -1;
+    if (pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) != 0)
+        fprintf(stderr, "PTHREAD_PRIO_INHERIT not available; using a plain mutex\n");
+    int rc = pthread_mutex_init(&report_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
 }
 
 static int start_io_thread(pthread_t *tid, struct io_state *io)
@@ -1324,6 +1573,7 @@ static int start_io_thread(pthread_t *tid, struct io_state *io)
     pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
     pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
     pthread_attr_setschedparam(&attr, &sp);
+    pthread_attr_setstacksize(&attr, IO_THREAD_STACK_BYTES);
     int rc = pthread_create(tid, &attr, io_thread_main, io);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
@@ -1333,11 +1583,24 @@ static int start_io_thread(pthread_t *tid, struct io_state *io)
     return 0;
 }
 
+static int parse_ulong(const char *text, unsigned long min, unsigned long max,
+                       unsigned long *out)
+{
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value < min || value > max)
+        return -1;
+    *out = value;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    uint16_t tcp_port = argc > 1 ? (uint16_t)strtoul(argv[1], NULL, 10) : DEFAULT_TCP_PORT;
-    unsigned int freq_hz = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : DEFAULT_FREQ_HZ;
+    unsigned long port_arg = DEFAULT_TCP_PORT;
+    unsigned long freq_arg = DEFAULT_FREQ_HZ;
     int chip_fd = -1;
+    int exit_code = EXIT_SUCCESS;
     struct io_state io;
     pthread_t io_tid;
     int io_started = 0;
@@ -1348,13 +1611,28 @@ int main(int argc, char **argv)
         io.clients[i].used = 0;
     }
 
+    if ((argc > 1 && parse_ulong(argv[1], 1UL, 65535UL, &port_arg) < 0) ||
+        (argc > 2 && parse_ulong(argv[2], FREQ_MIN_HZ, FREQ_MAX_HZ, &freq_arg) < 0)) {
+        fprintf(stderr, "usage: %s [tcp_port 1..65535] [freq_hz %u..%u]\n",
+                argv[0], FREQ_MIN_HZ, FREQ_MAX_HZ);
+        return EXIT_FAILURE;
+    }
+    uint16_t tcp_port = (uint16_t)port_arg;
+    unsigned int freq_hz = (unsigned int)freq_arg;
+
     if (timing_init(freq_hz, ADS_DELAY_CODE) < 0)
         return EXIT_FAILURE;
     if (check_environment() < 0)
         return EXIT_FAILURE;
+    if (report_lock_init() < 0) {
+        fprintf(stderr, "mutex initialisation failed\n");
+        return EXIT_FAILURE;
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGPIPE, SIG_IGN);       /* a closed stdout pipe must not kill the process */
     atexit(cleanup);
     try_realtime();
 
@@ -1390,8 +1668,9 @@ int main(int argc, char **argv)
     }
     close(chip_fd);
 
-    /* LEFT_FB is always drained non-blocking. */
+    /* Both event fds are read non-blocking (always after poll, or to drain). */
     fcntl(leftfb.fd, F_SETFL, fcntl(leftfb.fd, F_GETFL) | O_NONBLOCK);
+    fcntl(drdy.fd, F_SETFL, fcntl(drdy.fd, F_GETFL) | O_NONBLOCK);
 
     spi_fd = open(SPI_DEVICE, O_RDWR | O_CLOEXEC);
     if (spi_fd < 0) {
@@ -1432,9 +1711,20 @@ int main(int argc, char **argv)
          "CH2_spike_edge,CH2_spike_reject,CH2_spike_fallback,CH2_accepted");
     fflush(stdout);
 
+    fprintf(stderr,
+            "GPIO18 hardware PWM %u Hz, RANGE=%u DUTY=%u (50 %%), RIGHT inverted on board | "
+            "phase from LEFT_FB edges, DRDY-edge window %llu..%llu us | "
+            "ADC: HW START via XOR, pulse mode, DELAY code 0x%X, REF=%s, GAIN code 0x%X | "
+            "CH batch=%u pairs | output ~0.1 s | stale after %.1f s\n",
+            tm.freq_hz, tm.pwm_range, tm.pwm_duty,
+            (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us,
+            ADS_DELAY_CODE, USE_REF5040 ? "REF5040" : "AVDD(ratiometric)",
+            ADS_GAIN_CODE, CHANNEL_BATCH_PAIRS, (double)tm.stale_us / 1000000.0);
+
     if (start_io_thread(&io_tid, &io) < 0)
         return EXIT_FAILURE;
     io_started = 1;
+    log_deferred = 1;       /* from here on the acquisition thread never writes to stderr */
 
     struct channel_state channels[2] = {0};
     unsigned int channel_batch_count = 0U;
@@ -1444,12 +1734,13 @@ int main(int argc, char **argv)
     uint64_t pwm_epoch = 0;
     uint64_t missed_cycles = 0;
     uint64_t report_seq = 0;
-    uint64_t switch_not_before = 0;
     double ch1_vdiff_lpf_uv = 0.0, ch2_vdiff_lpf_uv = 0.0;
     int lpf_initialized = 0;
 
-    if (start_hardware_pwm(&pwm_epoch) < 0)
-        return EXIT_FAILURE;
+    if (start_hardware_pwm(&pwm_epoch) < 0) {
+        exit_code = EXIT_FAILURE;
+        goto shutdown;
+    }
 
     drdy_drain();
     edge_drain();
@@ -1464,16 +1755,6 @@ int main(int argc, char **argv)
     uint64_t pending_high_us = 0;
     uint64_t last_pair_us = 0;
 
-    fprintf(stderr,
-            "GPIO18 hardware PWM %u Hz, RANGE=%u DUTY=%u (50 %%), RIGHT inverted on board | "
-            "phase from LEFT_FB edges, DRDY-edge window %llu..%llu us | "
-            "ADC: HW START via XOR, pulse mode, DELAY code 0x%X, REF=%s, GAIN code 0x%X | "
-            "CH batch=%u pairs | output ~0.1 s\n",
-            tm.freq_hz, tm.pwm_range, tm.pwm_duty,
-            (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us,
-            ADS_DELAY_CODE, USE_REF5040 ? "REF5040" : "AVDD(ratiometric)",
-            ADS_GAIN_CODE, CHANNEL_BATCH_PAIRS);
-
     while (running) {
         struct channel_state *channel = &channels[selected_channel];
         uint64_t now = monotonic_us();
@@ -1484,30 +1765,63 @@ int main(int argc, char **argv)
             if (!excitation_ok()) {
                 pwm_regs[PWM_CTL] = 0;
                 peripheral_barrier();
-                fprintf(stderr, "FAULT: PWM registers changed underneath the firmware "
-                                "(audio? overlay? another process?) - excitation stopped, exiting\n");
-                running = 0;
+                rt_log("FAULT: PWM registers changed underneath the firmware "
+                       "(audio? overlay? another process?) - excitation stopped, exiting\n");
+                exit_code = EXIT_FAILURE;
                 break;
             }
+        }
+
+        /* -------- 0b. ADC state unknown -> restore and verify --------- */
+        if (adc_unknown && now >= adc_retry_at) {
+            dbg_adc_restore++;
+            if (adc_restore(selected_channel) == 0) {
+                adc_unknown = 0;
+                settle_pairs_left = MUX_SETTLE_PAIRS;
+                stall_timeouts = 0U;
+                stall_tag_fails = 0U;
+                rt_log("[ADC] configuration restored and verified on CH%u (restore #%llu)\n",
+                       selected_channel + 1U, (unsigned long long)dbg_adc_restore);
+            } else {
+                dbg_adc_restore_fail++;
+                adc_retry_at = monotonic_us() + ADC_RETRY_BACKOFF_US;
+                rt_log("[ADC] restore failed (fail #%llu); retry in %llu ms\n",
+                       (unsigned long long)dbg_adc_restore_fail,
+                       (unsigned long long)(ADC_RETRY_BACKOFF_US / 1000ULL));
+            }
+            have_high = 0;
+            drdy_drain();
+            adc_last_restore_us = monotonic_us();
+            last_drdy_us = adc_last_restore_us;
         }
 
         /* -------- 1. wait for a conversion result (one per edge) ------- */
         uint64_t drdy_us = 0;
         int rc = wait_events(&drdy_us);
+        if (rc == -2) {
+            rt_log("FAULT: GPIO event fd error - exiting\n");
+            exit_code = EXIT_FAILURE;
+            break;
+        }
         if (rc <= 0) {
-            if (monotonic_us() - last_drdy_us > tm.drdy_timeout_us) {
+            uint64_t t = monotonic_us();
+            if (t - last_drdy_us > tm.drdy_timeout_us) {
                 dbg_drdy_timeout++;
                 have_high = 0;
-                last_drdy_us = monotonic_us();   /* one count per timeout period */
+                last_drdy_us = t;   /* one count per timeout period */
+                stall_timeouts++;
                 if ((dbg_drdy_timeout % 100ULL) == 1ULL)
-                    fprintf(stderr, "[DBG] no DRDY for %llu us (count=%llu): START path / H5 1-2 / "
-                                    "EXC_EN watchdog tripped?\n",
-                            (unsigned long long)tm.drdy_timeout_us,
-                            (unsigned long long)dbg_drdy_timeout);
+                    rt_log("[DBG] no DRDY for %llu us (count=%llu): START path / H5 1-2 / "
+                           "EXC_EN watchdog tripped / ADC reset?\n",
+                           (unsigned long long)tm.drdy_timeout_us,
+                           (unsigned long long)dbg_drdy_timeout);
+                if (stall_timeouts >= ADC_STALL_TIMEOUTS)
+                    adc_note_stall("no DRDY");
             }
             continue;
         }
         last_drdy_us = drdy_us;
+        stall_timeouts = 0U;
 
         /* -------- 2. tag the phase from the LEFT_FB edge -------------- */
         int high = 0;
@@ -1515,13 +1829,17 @@ int main(int argc, char **argv)
             dbg_tag_fail++;
             have_high = 0;
             missed_cycles++;
+            stall_tag_fails++;
             if ((dbg_tag_fail % 100ULL) == 1ULL)
-                fprintf(stderr, "[DBG] phase tag failed count=%llu (LEFT_FB edges missing or "
-                                "DRDY outside %llu..%llu us after the edge)\n",
-                        (unsigned long long)dbg_tag_fail,
-                        (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us);
+                rt_log("[DBG] phase tag failed count=%llu (LEFT_FB edges missing or "
+                       "DRDY outside %llu..%llu us after the edge)\n",
+                       (unsigned long long)dbg_tag_fail,
+                       (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us);
+            if (stall_tag_fails >= ADC_STALL_TAG_FAILS)
+                adc_note_stall("DRDY not following START");
             continue;
         }
+        stall_tag_fails = 0U;
 
         /* -------- 3. read the result -------------------------------- */
         int32_t raw = 0;
@@ -1530,13 +1848,18 @@ int main(int argc, char **argv)
             have_high = 0;
             missed_cycles++;
             if ((dbg_rdata_fail % 100ULL) == 1ULL)
-                fprintf(stderr, "[DBG] RDATA/CRC fail count=%llu\n",
-                        (unsigned long long)dbg_rdata_fail);
+                rt_log("[DBG] RDATA/CRC fail count=%llu\n",
+                       (unsigned long long)dbg_rdata_fail);
             continue;
         }
-        if (drdy_pending()) {
-            /* The next conversion finished before or during the read:
-             * the data may belong to the next phase -> discard. */
+        /*
+         * Late read: the next conversion may have replaced the data.
+         *  - a newer DRDY event is already queued, or
+         *  - the read finished too close to (or after) the next expected DRDY
+         *    (time-based, independent of when the kernel delivers the event).
+         */
+        if (drdy_pending() ||
+            monotonic_us() + RDATA_MARGIN_US > drdy_us + tm.half_us) {
             dbg_late_read++;
             have_high = 0;
             missed_cycles++;
@@ -1573,6 +1896,10 @@ int main(int argc, char **argv)
         last_pair_us = drdy_us;
         dbg_pairs_ok++;
 
+        /* MUX / configuration not verified: do not attribute data to a channel. */
+        if (adc_unknown)
+            continue;
+
         if (warmup_pairs > 0U) {
             warmup_pairs--;
             continue;
@@ -1586,16 +1913,22 @@ int main(int argc, char **argv)
         channel_batch_count++;
 
         /* -------- 5. channel batch complete -> switch MUX ------------ */
-        if (channel_batch_count >= CHANNEL_BATCH_PAIRS && drdy_us >= switch_not_before) {
+        if (channel_batch_count >= CHANNEL_BATCH_PAIRS) {
             unsigned int next_channel = selected_channel ^ 1U;
 
             if (ads_select_channel(next_channel) < 0) {
-                /* Stay on the current channel and keep accumulating into it;
-                 * retry after a short back-off. Nothing is mislabeled. */
+                /*
+                 * The MUX may or may not have moved (e.g. write OK but
+                 * read-back failed, or RESET left the defaults). Treat the
+                 * ADC state as unknown: stop accumulating until step 0b has
+                 * restored and verified the configuration on the current
+                 * channel; the switch is then retried by the next pair.
+                 */
                 dbg_switch_fail++;
                 missed_cycles++;
                 have_high = 0;
-                switch_not_before = monotonic_us() + SWITCH_RETRY_BACKOFF_US;
+                adc_unknown = 1;
+                adc_retry_at = monotonic_us() + SWITCH_RETRY_BACKOFF_US;
                 drdy_drain();
                 continue;
             }
@@ -1619,17 +1952,16 @@ int main(int argc, char **argv)
             continue;
 
         if (channels[0].sample_count == 0 || channels[1].sample_count == 0) {
-            fprintf(stderr,
-                    "[frame-no-data] CH1=%u CH2=%u missed=%llu drdy_to=%llu tag_fail=%llu "
-                    "late=%llu rdata=%llu unpaired=%llu pairs_ok=%llu\n",
-                    channels[0].sample_count, channels[1].sample_count,
-                    (unsigned long long)missed_cycles,
-                    (unsigned long long)dbg_drdy_timeout,
-                    (unsigned long long)dbg_tag_fail,
-                    (unsigned long long)dbg_late_read,
-                    (unsigned long long)dbg_rdata_fail,
-                    (unsigned long long)dbg_unpaired,
-                    (unsigned long long)dbg_pairs_ok);
+            rt_log("[frame-no-data] CH1=%u CH2=%u missed=%llu drdy_to=%llu tag_fail=%llu "
+                   "late=%llu rdata=%llu unpaired=%llu pairs_ok=%llu\n",
+                   channels[0].sample_count, channels[1].sample_count,
+                   (unsigned long long)missed_cycles,
+                   (unsigned long long)dbg_drdy_timeout,
+                   (unsigned long long)dbg_tag_fail,
+                   (unsigned long long)dbg_late_read,
+                   (unsigned long long)dbg_rdata_fail,
+                   (unsigned long long)dbg_unpaired,
+                   (unsigned long long)dbg_pairs_ok);
             last_report = now;
             report_ready = 0;
             continue;
@@ -1657,9 +1989,12 @@ int main(int argc, char **argv)
             ch1_vdiff_lpf_uv += alpha * ((double)s.ch1_uv - ch1_vdiff_lpf_uv);
             ch2_vdiff_lpf_uv += alpha * ((double)s.ch2_uv - ch2_vdiff_lpf_uv);
         }
+        s.ch1_lpf_uv = ch1_vdiff_lpf_uv;
+        s.ch2_lpf_uv = ch2_vdiff_lpf_uv;
         s.ch1_lpf_mdeg = fit_angle_mdeg(ch1_vdiff_lpf_uv / SENSOR_UV_PER_MDEG);
         s.ch2_lpf_mdeg = fit_angle_mdeg(ch2_vdiff_lpf_uv / SENSOR_UV_PER_MDEG);
 
+        s.publish_us = now;
         s.elapsed_s = (double)(now - pwm_epoch) / 1000000.0;
         s.ch1_count = channels[0].sample_count;
         s.ch2_count = channels[1].sample_count;
@@ -1680,6 +2015,9 @@ int main(int argc, char **argv)
         s.switch_fail = dbg_switch_fail;
         s.edge_dropped = dbg_edge_dropped;
         s.drdy_dropped = dbg_drdy_dropped;
+        s.adc_stall = dbg_adc_stall;
+        s.adc_restore = dbg_adc_restore;
+        s.adc_restore_fail = dbg_adc_restore_fail;
         s.seq = ++report_seq;
 
         pthread_mutex_lock(&report_lock);
@@ -1693,13 +2031,16 @@ int main(int argc, char **argv)
         report_ready = 0;
     }
 
+shutdown:
     running = 0;
     if (io_started)
         pthread_join(io_tid, NULL);
+    log_deferred = 0;
+    log_drain();            /* anything queued after the I/O thread's last tick */
     for (int i = 0; i < TCP_MAX_CLIENTS; ++i)
         close_tcp_client(&io.clients[i]);
     if (io.server_fd >= 0)
         close(io.server_fd);
 
-    return EXIT_SUCCESS;
+    return exit_code;       /* atexit(cleanup) stops the PWM */
 }
