@@ -1,5 +1,5 @@
 /*
- * Electrolytic tilt sensor reader – Rev 3 HAT firmware
+ * Electrolytic tilt sensor reader �� Rev 3 HAT firmware
  *
  * Hardware assumptions (Rev 3 schematic):
  *   - GPIO18 : single hardware PWM, exact 50 % -> AHCT125 1A -> LEFT
@@ -40,7 +40,7 @@
  *   2. After a failed channel switch the MUX state is treated as unknown:
  *      nothing is accumulated until the full configuration is verified again
  *   3. drdy_drain() keeps drdy_seqno_last in step (no false drdy_drop counts)
- *   4. TCP #deg? / #vol? return the LPF (+fit +offset) values again
+ *   4. TCP #deg? / #vol? return raw report values before LPF/fit/offset
  *   5. report_lock uses priority inheritance
  *   6. The acquisition loop no longer writes to stderr: messages go through
  *      a lock-free ring and are printed by the I/O thread
@@ -50,7 +50,7 @@
  *      node is reported instead of silently passing
  *   9. ADC start-up messages go to stderr (stdout is CSV only)
  *  10. A fault exit returns EXIT_FAILURE
- *  11. SIGPIPE ignored, SIGHUP handled; arguments validated; poll errors
+ *  11. SIGPIPE and SIGHUP ignored; arguments validated; poll errors
  *      on the GPIO event fds are fatal instead of spinning
  */
 
@@ -107,7 +107,7 @@
 #endif
 
 /*
- * MODE1.DELAY[3:0] – settling delay inserted by the ADC after the START edge.
+ * MODE1.DELAY[3:0] �� settling delay inserted by the ADC after the START edge.
  * Codes 0..7 = 0, 50, 59, 67, 85, 119, 189, 328 us. 0x06 (189 us) is the
  * default; timing_init() refuses combinations that do not fit the half period.
  */
@@ -498,7 +498,7 @@ static int timing_init(unsigned int freq_hz, unsigned int delay_code)
 }
 
 /* ------------------------------------------------------------------ */
-/* Hardware PWM – GPIO18 only                                          */
+/* Hardware PWM �� GPIO18 only                                          */
 /* ------------------------------------------------------------------ */
 
 static void *map_peripheral(int mem_fd, off_t address)
@@ -1301,8 +1301,8 @@ static void send_all_nonblocking(int fd, const char *buffer, size_t length)
 }
 
 /*
- * #deg? : LPF + 5th-order fit + offset [mdeg]   (same as the previous firmware)
- * #vol? : LPF output [mV]
+ * #deg? : Raw angle [mdeg], without LPF/fit/offset
+ * #vol? : Raw voltage [mV], without LPF
  * NODATA before the first report, STALE when acquisition has stopped
  * producing valid reports.
  */
@@ -1327,12 +1327,12 @@ static void handle_tcp_command(int fd, const char *command,
     } else if (is_deg) {
         length = snprintf(response, sizeof(response),
                           "CH1=%.3f mdeg,CH2=%.3f mdeg\r\n",
-                          s->ch1_lpf_mdeg + offset_ch1,
-                          s->ch2_lpf_mdeg + offset_ch2);
+                          s->ch1_mdeg,
+                          s->ch2_mdeg);
     } else if (is_vol) {
         length = snprintf(response, sizeof(response),
                           "CH1=%.6f mV,CH2=%.6f mV\r\n",
-                          s->ch1_lpf_uv / 1000.0, s->ch2_lpf_uv / 1000.0);
+                          s->ch1_uv / 1000.0, s->ch2_uv / 1000.0);
     } else {
         length = snprintf(response, sizeof(response), "ERR\r\n");
     }
@@ -1471,39 +1471,15 @@ static void *io_thread_main(void *arg)
             }
 
             if (csv_ok) {
-                int rc = printf("%.3f,%d,%.1f,"
-                       "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
-                       "%lld,%lld,%ld,%.3f,%.3f,%.3f,"
-                       "%u,%u,%u,%u,%u,%u,%u,%u\n",
-                       s.elapsed_s, board_temp_mC,
-                       temp_lpf_initialized ? temp_lpf_mC : -1.0,
-                       (long long)s.ch1_high, (long long)s.ch1_low, (long)s.ch1_uv,
-                       s.ch1_mdeg, s.ch1_lpf_mdeg, s.ch1_lpf_mdeg + offset_ch1,
-                       (long long)s.ch2_high, (long long)s.ch2_low, (long)s.ch2_uv,
-                       s.ch2_mdeg, s.ch2_lpf_mdeg, s.ch2_lpf_mdeg + offset_ch2,
-                       s.ch1_spike_edge, s.ch1_spike_reject, s.ch1_spike_fallback, s.ch1_accepted,
-                       s.ch2_spike_edge, s.ch2_spike_reject, s.ch2_spike_fallback, s.ch2_accepted);
+                int rc = printf("%.3f,%d,%.3f,%.3f\n",
+                                s.elapsed_s, board_temp_mC, s.ch1_mdeg, s.ch2_mdeg);
                 if (rc < 0 || fflush(stdout) != 0) {
                     csv_ok = 0;     /* SIGPIPE is ignored: keep measuring, TCP still works */
                     fprintf(stderr, "stdout closed (%s); CSV output stopped\n", strerror(errno));
                 }
             }
 
-            fprintf(stderr,
-                    "samples: CH1=%u acc=%u rej=%u | CH2=%u acc=%u rej=%u | "
-                    "missed=%llu drdy_to=%llu tag_fail=%llu late=%llu rdata=%llu unpaired=%llu "
-                    "mux_retry=%llu mux_reset=%llu switch_fail=%llu edge_drop=%llu drdy_drop=%llu "
-                    "adc_stall=%llu adc_restore=%llu adc_restore_fail=%llu\n",
-                    s.ch1_count, s.ch1_accepted, s.ch1_spike_reject,
-                    s.ch2_count, s.ch2_accepted, s.ch2_spike_reject,
-                    (unsigned long long)s.missed, (unsigned long long)s.drdy_timeout,
-                    (unsigned long long)s.tag_fail, (unsigned long long)s.late_read,
-                    (unsigned long long)s.rdata_fail, (unsigned long long)s.unpaired,
-                    (unsigned long long)s.mux_retry, (unsigned long long)s.mux_reset,
-                    (unsigned long long)s.switch_fail, (unsigned long long)s.edge_dropped,
-                    (unsigned long long)s.drdy_dropped,
-                    (unsigned long long)s.adc_stall, (unsigned long long)s.adc_restore,
-                    (unsigned long long)s.adc_restore_fail);
+            /* Per-report diagnostic printing disabled. */
         }
 
         /* Staleness: no valid report for tm.stale_us (also before the first one). */
@@ -1631,7 +1607,7 @@ int main(int argc, char **argv)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    signal(SIGHUP, on_signal);
+    signal(SIGHUP, SIG_IGN);        /* keep running after SSH disconnect */
     signal(SIGPIPE, SIG_IGN);       /* a closed stdout pipe must not kill the process */
     atexit(cleanup);
     try_realtime();
@@ -1702,13 +1678,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "TCP command server listening on port %u (up to %u clients)\n",
             tcp_port, TCP_MAX_CLIENTS);
 
-    puts("time,Temp_raw_mC,Temp_LPF_mC,"
-         "CH1_HIGH_raw,CH1_LOW_raw,CH1_VDIFF_raw_uV,"
-         "CH1_VDIFF_mdeg,CH1_LPF_fitted_mdeg,CH1_LPF_fitted_mdeg_offset,"
-         "CH2_HIGH_raw,CH2_LOW_raw,CH2_VDIFF_raw_uV,"
-         "CH2_VDIFF_mdeg,CH2_LPF_fitted_mdeg,CH2_LPF_fitted_mdeg_offset,"
-         "CH1_spike_edge,CH1_spike_reject,CH1_spike_fallback,CH1_accepted,"
-         "CH2_spike_edge,CH2_spike_reject,CH2_spike_fallback,CH2_accepted");
+    puts("time_s,Temp_raw_mC,CH1_raw_mdeg,CH2_raw_mdeg");
     fflush(stdout);
 
     fprintf(stderr,
