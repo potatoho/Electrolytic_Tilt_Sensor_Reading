@@ -1,5 +1,5 @@
 /*
- * Electrolytic tilt sensor reader �� Rev 3 HAT firmware
+ * Electrolytic tilt sensor reader 占쏙옙 Rev 3 HAT firmware
  *
  * Hardware assumptions (Rev 3 schematic):
  *   - GPIO18 : single hardware PWM, exact 50 % -> AHCT125 1A -> LEFT
@@ -107,7 +107,7 @@
 #endif
 
 /*
- * MODE1.DELAY[3:0] �� settling delay inserted by the ADC after the START edge.
+ * MODE1.DELAY[3:0] 占쏙옙 settling delay inserted by the ADC after the START edge.
  * Codes 0..7 = 0, 50, 59, 67, 85, 119, 189, 328 us. 0x06 (189 us) is the
  * default; timing_init() refuses combinations that do not fit the half period.
  */
@@ -147,6 +147,8 @@
 #define SWITCH_RETRY_BACKOFF_US 20000ULL
 #define IO_TICK_US            20000ULL
 #define REPORT_INTERVAL_US   100000ULL
+#define ANGLE_LIMIT_MDEG       3000.0
+#define ANGLE_LIMIT_REPORTS    10U
 #define LPF_TAU_SECONDS       5.0
 #define ROBUST_MAX_PAIRS       512U
 #define ROBUST_MAD_K           6.0
@@ -498,7 +500,7 @@ static int timing_init(unsigned int freq_hz, unsigned int delay_code)
 }
 
 /* ------------------------------------------------------------------ */
-/* Hardware PWM �� GPIO18 only                                          */
+/* Hardware PWM 占쏙옙 GPIO18 only                                          */
 /* ------------------------------------------------------------------ */
 
 static void *map_peripheral(int mem_fd, off_t address)
@@ -1580,6 +1582,7 @@ int main(int argc, char **argv)
     struct io_state io;
     pthread_t io_tid;
     int io_started = 0;
+    char angle_fault[256] = {0};
 
     io.server_fd = -1;
     for (int i = 0; i < TCP_MAX_CLIENTS; ++i) {
@@ -1704,6 +1707,7 @@ int main(int argc, char **argv)
     uint64_t pwm_epoch = 0;
     uint64_t missed_cycles = 0;
     uint64_t report_seq = 0;
+    unsigned int angle_over_count[2] = {0U, 0U};
     double ch1_vdiff_lpf_uv = 0.0, ch2_vdiff_lpf_uv = 0.0;
     int lpf_initialized = 0;
 
@@ -1744,6 +1748,7 @@ int main(int argc, char **argv)
 
         /* -------- 0b. ADC state unknown -> restore and verify --------- */
         if (adc_unknown && now >= adc_retry_at) {
+            angle_over_count[0] = angle_over_count[1] = 0U;
             dbg_adc_restore++;
             if (adc_restore(selected_channel) == 0) {
                 adc_unknown = 0;
@@ -1922,6 +1927,7 @@ int main(int argc, char **argv)
             continue;
 
         if (channels[0].sample_count == 0 || channels[1].sample_count == 0) {
+            angle_over_count[0] = angle_over_count[1] = 0U;
             rt_log("[frame-no-data] CH1=%u CH2=%u missed=%llu drdy_to=%llu tag_fail=%llu "
                    "late=%llu rdata=%llu unpaired=%llu pairs_ok=%llu\n",
                    channels[0].sample_count, channels[1].sample_count,
@@ -1948,6 +1954,35 @@ int main(int argc, char **argv)
         s.ch2_uv = code_to_uv(ch2_vdiff_avg);
         s.ch1_mdeg = s.ch1_uv / SENSOR_UV_PER_MDEG;
         s.ch2_mdeg = s.ch2_uv / SENSOR_UV_PER_MDEG;
+
+        /* Independent consecutive-report limits on raw angles (before LPF/fit). */
+        if (now - last_report > tm.stale_us)
+            angle_over_count[0] = angle_over_count[1] = 0U;
+
+        const double angles[2] = {s.ch1_mdeg, s.ch2_mdeg};
+        for (unsigned int i = 0U; i < 2U; ++i) {
+            if (fabs(angles[i]) >= ANGLE_LIMIT_MDEG)
+                ++angle_over_count[i];
+            else
+                angle_over_count[i] = 0U;
+        }
+
+        if (angle_over_count[0] >= ANGLE_LIMIT_REPORTS ||
+            angle_over_count[1] >= ANGLE_LIMIT_REPORTS) {
+            const char *fault_ch = angle_over_count[0] >= ANGLE_LIMIT_REPORTS
+                ? (angle_over_count[1] >= ANGLE_LIMIT_REPORTS ? "CH1+CH2" : "CH1")
+                : "CH2";
+            /* Stop excitation immediately, before any potentially slow I/O. */
+            pwm_regs[PWM_CTL] = 0;
+            peripheral_barrier();
+            snprintf(angle_fault, sizeof(angle_fault),
+                     "ERR ANGLE_LIMIT %s CH1=%.3f mdeg CH2=%.3f mdeg "
+                     "count=%u/%u limit=%.0f mdeg; exiting\r\n",
+                     fault_ch, s.ch1_mdeg, s.ch2_mdeg,
+                     angle_over_count[0], angle_over_count[1], ANGLE_LIMIT_MDEG);
+            exit_code = EXIT_FAILURE;
+            goto shutdown;
+        }
 
         double dt = (double)(now - last_report) / 1000000.0;
         if (!lpf_initialized) {
@@ -2007,6 +2042,15 @@ shutdown:
         pthread_join(io_tid, NULL);
     log_deferred = 0;
     log_drain();            /* anything queued after the I/O thread's last tick */
+
+    /* I/O thread has stopped: main now owns the TCP client sockets. */
+    if (angle_fault[0] != '\0') {
+        fputs(angle_fault, stderr);
+        for (int i = 0; i < TCP_MAX_CLIENTS; ++i) {
+            if (io.clients[i].fd >= 0)
+                send_all_nonblocking(io.clients[i].fd, angle_fault, strlen(angle_fault));
+        }
+    }
     for (int i = 0; i < TCP_MAX_CLIENTS; ++i)
         close_tcp_client(&io.clients[i]);
     if (io.server_fd >= 0)
