@@ -1,5 +1,5 @@
 /*
- * Electrolytic tilt sensor reader 占쏙옙 Rev 3 HAT firmware
+ * Electrolytic tilt sensor reader - Rev 3 HAT firmware
  *
  * Hardware assumptions (Rev 3 schematic):
  *   - GPIO18 : single hardware PWM, exact 50 % -> AHCT125 1A -> LEFT
@@ -52,6 +52,31 @@
  *  10. A fault exit returns EXIT_FAILURE
  *  11. SIGPIPE and SIGHUP ignored; arguments validated; poll errors
  *      on the GPIO event fds are fatal instead of spinning
+ *
+ * Sensor protection (this revision):
+ *   - The raw-angle limit (ANGLE_LIMIT_MDEG / ANGLE_LIMIT_REPORTS) is removed.
+ *   - Mid-voltage monitor: AINx is read against AINCOM = AGND (H4), so
+ *     HIGH ~ 2.5 V + s and LOW ~ 2.5 V - s; (HIGH+LOW)/2 must stay at the
+ *     excitation mid voltage whatever the tilt. Every report classifies each
+ *     enabled channel (CH_ENABLE_MASK) as OK / OPEN / EXC:
+ *       mid off by > MID_TOL_UV and |vdiff| >= FAULT_DIFF_MIN_UV -> EXC
+ *       mid off by > MID_TOL_UV and |vdiff| <  FAULT_DIFF_MIN_UV -> OPEN (centre wire)
+ *       mid in tolerance   and |vdiff| >= AMP_OPEN_UV            -> OPEN (one excitation wire)
+ *   - EXC on any channel for PROTECT_REPORTS consecutive reports: excitation
+ *     is stopped at once, a latch file is written and the program exits with
+ *     EXIT_PROTECT. The latch file blocks every later start until deleted.
+ *   - OPEN does not stop the program: the channel is reported invalid and
+ *     measurement continues (logged once after OPEN_REPORTS reports and once
+ *     on recovery). With OPEN_FAULT_EXITS=1 it stops the excitation and exits
+ *     with EXIT_PROTECT, without a latch file.
+ *   - LEFT stuck detection: ADC_STALL_TAG_FAILS consecutive phase-tag
+ *     failures with no LEFT_FB edge for LEFT_FB_SILENT_HALF_PERIODS half
+ *     periods are handled like EXC (START comes straight from GPIO18, so the
+ *     ADC keeps converting while the LEFT output is stuck).
+ *   - Output: a channel that is not OK is never published as a number
+ *     (TCP #deg? / #vol? answer OPEN or FAULT for it, CSV prints nan).
+ *     New TCP command #mid? (always numeric). On a protective exit the
+ *     connected clients get one "ERR EXC_FAULT ..." / "ERR SENSOR_OPEN ..." line.
  */
 
 #define _GNU_SOURCE
@@ -75,6 +100,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -107,7 +133,7 @@
 #endif
 
 /*
- * MODE1.DELAY[3:0] 占쏙옙 settling delay inserted by the ADC after the START edge.
+ * MODE1.DELAY[3:0] - settling delay inserted by the ADC after the START edge.
  * Codes 0..7 = 0, 50, 59, 67, 85, 119, 189, 328 us. 0x06 (189 us) is the
  * default; timing_init() refuses combinations that do not fit the half period.
  */
@@ -147,8 +173,6 @@
 #define SWITCH_RETRY_BACKOFF_US 20000ULL
 #define IO_TICK_US            20000ULL
 #define REPORT_INTERVAL_US   100000ULL
-#define ANGLE_LIMIT_MDEG       3000.0
-#define ANGLE_LIMIT_REPORTS    10U
 #define LPF_TAU_SECONDS       5.0
 #define ROBUST_MAX_PAIRS       512U
 #define ROBUST_MAD_K           6.0
@@ -165,6 +189,54 @@
 #define ADC_RETRY_BACKOFF_US        100000ULL      /* after a failed restore */
 #define ADS_RESET_SETTLE_US           1000U
 #define STALE_MIN_US               1000000ULL      /* TCP answers STALE after this (or 5 cycles) */
+
+/*
+ * Sensor protection: mid-voltage monitor, LEFT stuck detection, latch file.
+ * All of these can be overridden at build time (-DNAME=value).
+ */
+#ifndef MID_EXPECT_UV
+#define MID_EXPECT_UV               2500000     /* expected (HIGH+LOW)/2 [uV] */
+#endif
+#ifndef MID_TOL_UV
+#define MID_TOL_UV                   100000     /* allowed deviation of the mid voltage [uV] */
+#endif
+#ifndef FAULT_DIFF_MIN_UV
+#define FAULT_DIFF_MIN_UV            200000     /* mid off and |vdiff| >= this -> EXC, below -> OPEN */
+#endif
+#ifndef AMP_OPEN_UV
+#define AMP_OPEN_UV                 2200000     /* mid OK and |vdiff| >= this -> OPEN (one excitation wire) */
+#endif
+#ifndef PROTECT_REPORTS
+#define PROTECT_REPORTS                   8     /* consecutive EXC reports before the protective stop */
+#endif
+#ifndef OPEN_REPORTS
+#define OPEN_REPORTS                      5     /* consecutive OPEN reports before it is logged / acted on */
+#endif
+#ifndef OPEN_FAULT_EXITS
+#define OPEN_FAULT_EXITS                  0     /* 1: OPEN also stops the excitation and exits (no latch) */
+#endif
+#ifndef CH_ENABLE_MASK
+#define CH_ENABLE_MASK                  0x3     /* monitored channels: bit0 = CH1, bit1 = CH2 */
+#endif
+#ifndef LEFT_FB_SILENT_HALF_PERIODS
+#define LEFT_FB_SILENT_HALF_PERIODS      20     /* no LEFT_FB edge for this many half periods = stuck */
+#endif
+#ifndef EXIT_PROTECT
+#define EXIT_PROTECT                     42     /* exit status of a protective stop / latched start */
+#endif
+#ifndef PROTECT_LATCH_DIR
+#define PROTECT_LATCH_DIR  "/var/lib/tilt"
+#endif
+#ifndef PROTECT_LATCH_FILE
+#define PROTECT_LATCH_FILE "/var/lib/tilt/protect.latch"
+#endif
+
+#define FAULT_MSG_LEN          384U
+
+/* Channel state of one report (report_snapshot.chN_state). */
+#define CH_STATE_OK              0
+#define CH_STATE_OPEN            1     /* centre wire or one excitation wire open */
+#define CH_STATE_EXC             2     /* excitation fault: sensor needs protection */
 
 /* Deferred log ring (acquisition thread -> I/O thread) */
 #define LOG_RING_SIZE           64U
@@ -242,9 +314,9 @@
 
 #define DT_ROOT            "/proc/device-tree"
 
-/* Final angle offset correction [mdeg]. */
-static double offset_ch1 = 0.0;
-static double offset_ch2 = 0.0;
+/* Final angle offset correction [mdeg]. Reserved: not applied anywhere yet. */
+static double offset_ch1 __attribute__((unused)) = 0.0;
+static double offset_ch2 __attribute__((unused)) = 0.0;
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -296,6 +368,8 @@ struct report_snapshot {
     double elapsed_s;
     int64_t ch1_high, ch1_low, ch2_high, ch2_low;
     int32_t ch1_uv, ch2_uv;
+    int32_t ch1_mid_uv, ch2_mid_uv;        /* (HIGH+LOW)/2 [uV], this report only */
+    int ch1_state, ch2_state;              /* CH_STATE_*, this report only (not debounced) */
     double ch1_mdeg, ch2_mdeg;             /* raw, this report only */
     double ch1_lpf_uv, ch2_lpf_uv;         /* LPF output [uV] */
     double ch1_lpf_mdeg, ch2_lpf_mdeg;     /* LPF + 5th-order fit */
@@ -368,6 +442,11 @@ static uint64_t adc_retry_at;           /* earliest time for the next restore */
 static uint64_t adc_last_restore_us;
 static unsigned int stall_timeouts;
 static unsigned int stall_tag_fails;
+
+/* Sensor protection monitor (acquisition thread only) */
+static unsigned int mon_exc_count[2];   /* consecutive EXC reports per channel */
+static unsigned int mon_open_count[2];  /* consecutive OPEN reports per channel */
+static int mon_open_announced[2];       /* OPEN has been logged, recovery not yet */
 
 static const unsigned int ads_delay_us[8] = { 0, 50, 59, 67, 85, 119, 189, 328 };
 
@@ -500,7 +579,7 @@ static int timing_init(unsigned int freq_hz, unsigned int delay_code)
 }
 
 /* ------------------------------------------------------------------ */
-/* Hardware PWM 占쏙옙 GPIO18 only                                          */
+/* Hardware PWM - GPIO18 only                                          */
 /* ------------------------------------------------------------------ */
 
 static void *map_peripheral(int mem_fd, off_t address)
@@ -831,6 +910,24 @@ static int tag_phase(uint64_t drdy_us, int *high)
         return -1;
     *high = e->high;
     return 0;
+}
+
+/*
+ * LEFT stuck check, used when the phase tag keeps failing: 1 when the ring
+ * holds no LEFT_FB edge at all, or the most recent one is at least
+ * LEFT_FB_SILENT_HALF_PERIODS half periods older than this DRDY.
+ * *silent_us = age of that edge (0 when there is none).
+ */
+static int left_fb_silent(uint64_t drdy_us, uint64_t *silent_us)
+{
+    *silent_us = 0U;
+    if (edge_count == 0U)
+        return 1;
+    const struct edge *e = &edge_ring[(edge_head + EDGE_RING_SIZE - 1U) % EDGE_RING_SIZE];
+    if (e->ts_us >= drdy_us)
+        return 0;
+    *silent_us = drdy_us - e->ts_us;
+    return *silent_us >= (uint64_t)LEFT_FB_SILENT_HALF_PERIODS * tm.half_us;
 }
 
 /*
@@ -1217,6 +1314,135 @@ static int32_t code_to_uv(int64_t code)
     return (int32_t)uv;
 }
 
+/* ------------------------------------------------------------------ */
+/* Sensor protection: mid-voltage monitor and latch file               */
+/* ------------------------------------------------------------------ */
+
+/* Classify one channel of one report. Disabled channels are always OK. */
+static int classify_channel(unsigned int index, int32_t mid_uv, int32_t vdiff_uv)
+{
+    if ((((unsigned int)(CH_ENABLE_MASK) >> index) & 1U) == 0U)
+        return CH_STATE_OK;
+
+    long long mid_dev = llabs((long long)mid_uv - (long long)(MID_EXPECT_UV));
+    long long diff = llabs((long long)vdiff_uv);
+
+    if (mid_dev > (long long)(MID_TOL_UV))
+        return diff >= (long long)(FAULT_DIFF_MIN_UV) ? CH_STATE_EXC : CH_STATE_OPEN;
+    if (diff >= (long long)(AMP_OPEN_UV))
+        return CH_STATE_OPEN;
+    return CH_STATE_OK;
+}
+
+/* State name used in log / fault messages. */
+static const char *ch_state_name(int state)
+{
+    switch (state) {
+    case CH_STATE_OK:   return "OK";
+    case CH_STATE_OPEN: return "OPEN";
+    default:            return "EXC";
+    }
+}
+
+/* Text sent instead of a number by #deg? / #vol? for a channel that is not OK. */
+static const char *ch_state_text(int state)
+{
+    return state == CH_STATE_OPEN ? "OPEN" : "FAULT";
+}
+
+static void monitor_reset_counts(void)
+{
+    mon_exc_count[0] = mon_exc_count[1] = 0U;
+    mon_open_count[0] = mon_open_count[1] = 0U;
+}
+
+/* Fault line for the TCP clients, stderr and the latch file. No I/O here. */
+static void format_fault_message(char *out, size_t size, const char *tag,
+                                 const struct report_snapshot *s, const char *action)
+{
+    snprintf(out, size,
+             "ERR %s CH1 mid=%.3f mV vdiff=%.3f mV state=%s; "
+             "CH2 mid=%.3f mV vdiff=%.3f mV state=%s; %s\r\n",
+             tag,
+             s->ch1_mid_uv / 1000.0, s->ch1_uv / 1000.0, ch_state_name(s->ch1_state),
+             s->ch2_mid_uv / 1000.0, s->ch2_uv / 1000.0, ch_state_name(s->ch2_state),
+             action);
+}
+
+/* 1 when the latch file exists (its content, the reason, is copied to `reason`). */
+static int protect_latch_present(char *reason, size_t size)
+{
+    reason[0] = '\0';
+    if (access(PROTECT_LATCH_FILE, F_OK) != 0)
+        return 0;
+
+    int fd = open(PROTECT_LATCH_FILE, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, reason, size - 1U);
+        close(fd);
+        reason[n > 0 ? n : 0] = '\0';
+    }
+    return 1;
+}
+
+/*
+ * Write "<local time> <fault message>" to the latch file and fsync it.
+ * Called from the shutdown path only (never from the acquisition loop).
+ */
+static int protect_latch_write(const char *message)
+{
+    char stamp[48] = "unknown-time";
+    char line[FAULT_MSG_LEN + 64U];
+    time_t wall = time(NULL);
+    struct tm cal;              /* calendar time; the global `tm` is the timing table */
+
+    if (localtime_r(&wall, &cal) != NULL)
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S %z", &cal);
+
+    int length = snprintf(line, sizeof(line), "%s %s", stamp, message);
+    if (length < 0)
+        return -1;
+    if ((size_t)length >= sizeof(line))
+        length = (int)sizeof(line) - 1;
+    /* The TCP line ends with CR LF; the file gets a plain newline. */
+    while (length > 0 && (line[length - 1] == '\r' || line[length - 1] == '\n'))
+        length--;
+    line[length++] = '\n';
+
+    if (mkdir(PROTECT_LATCH_DIR, 0755) < 0 && errno != EEXIST)
+        return -1;
+
+    int fd = open(PROTECT_LATCH_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+
+    int rc = 0;
+    size_t done = 0;
+    while (done < (size_t)length) {
+        ssize_t n = write(fd, line + done, (size_t)length - done);
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            rc = -1;
+            break;
+        }
+    }
+    if (fsync(fd) < 0)
+        rc = -1;
+    if (close(fd) < 0)
+        rc = -1;
+
+    /* Make the directory entry durable as well (best effort). */
+    int dir_fd = open(PROTECT_LATCH_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        (void)fsync(dir_fd);
+        close(dir_fd);
+    }
+    return rc;
+}
+
 static int read_board_temp_mC(void)
 {
     int fd = open("/sys/class/thermal/thermal_zone0/temp", O_RDONLY | O_CLOEXEC);
@@ -1302,9 +1528,22 @@ static void send_all_nonblocking(int fd, const char *buffer, size_t length)
     }
 }
 
+/* One channel field of a #deg? / #vol? answer: a number, or OPEN / FAULT. */
+static void format_channel_value(char *out, size_t size, int state,
+                                 double value, int precision, const char *unit)
+{
+    if (state == CH_STATE_OK)
+        snprintf(out, size, "%.*f %s", precision, value, unit);
+    else
+        snprintf(out, size, "%s", ch_state_text(state));
+}
+
 /*
  * #deg? : Raw angle [mdeg], without LPF/fit/offset
  * #vol? : Raw voltage [mV], without LPF
+ *         A channel that is not OK answers OPEN or FAULT instead of a number,
+ *         e.g. "CH1=OPEN,CH2=-4.812 mdeg".
+ * #mid? : Mid voltage (HIGH+LOW)/2 [mV]; always numeric, also in a fault state
  * NODATA before the first report, STALE when acquisition has stopped
  * producing valid reports.
  */
@@ -1319,22 +1558,28 @@ static void handle_tcp_command(int fd, const char *command,
 
     int is_deg = strcmp(command, "#deg?") == 0;
     int is_vol = strcmp(command, "#vol?") == 0;
+    int is_mid = strcmp(command, "#mid?") == 0;
+    int is_query = is_deg || is_vol || is_mid;
+    char ch1[48], ch2[48];
 
     if (strcmp(command, "quit") == 0 || strcmp(command, "exit") == 0) {
         length = snprintf(response, sizeof(response), "BYE\r\n");
-    } else if ((is_deg || is_vol) && s->seq == 0U) {
+    } else if (is_query && s->seq == 0U) {
         length = snprintf(response, sizeof(response), "NODATA\r\n");
-    } else if ((is_deg || is_vol) && stale) {
+    } else if (is_query && stale) {
         length = snprintf(response, sizeof(response), "STALE\r\n");
     } else if (is_deg) {
-        length = snprintf(response, sizeof(response),
-                          "CH1=%.3f mdeg,CH2=%.3f mdeg\r\n",
-                          s->ch1_mdeg,
-                          s->ch2_mdeg);
+        format_channel_value(ch1, sizeof(ch1), s->ch1_state, s->ch1_mdeg, 3, "mdeg");
+        format_channel_value(ch2, sizeof(ch2), s->ch2_state, s->ch2_mdeg, 3, "mdeg");
+        length = snprintf(response, sizeof(response), "CH1=%s,CH2=%s\r\n", ch1, ch2);
     } else if (is_vol) {
+        format_channel_value(ch1, sizeof(ch1), s->ch1_state, s->ch1_uv / 1000.0, 6, "mV");
+        format_channel_value(ch2, sizeof(ch2), s->ch2_state, s->ch2_uv / 1000.0, 6, "mV");
+        length = snprintf(response, sizeof(response), "CH1=%s,CH2=%s\r\n", ch1, ch2);
+    } else if (is_mid) {
         length = snprintf(response, sizeof(response),
-                          "CH1=%.6f mV,CH2=%.6f mV\r\n",
-                          s->ch1_uv / 1000.0, s->ch2_uv / 1000.0);
+                          "CH1=%.3f mV,CH2=%.3f mV\r\n",
+                          s->ch1_mid_uv / 1000.0, s->ch2_mid_uv / 1000.0);
     } else {
         length = snprintf(response, sizeof(response), "ERR\r\n");
     }
@@ -1473,8 +1718,11 @@ static void *io_thread_main(void *arg)
             }
 
             if (csv_ok) {
+                /* A channel that is not OK is printed as nan, never as a number. */
+                double csv_ch1 = s.ch1_state == CH_STATE_OK ? s.ch1_mdeg : (double)NAN;
+                double csv_ch2 = s.ch2_state == CH_STATE_OK ? s.ch2_mdeg : (double)NAN;
                 int rc = printf("%.3f,%d,%.3f,%.3f\n",
-                                s.elapsed_s, board_temp_mC, s.ch1_mdeg, s.ch2_mdeg);
+                                s.elapsed_s, board_temp_mC, csv_ch1, csv_ch2);
                 if (rc < 0 || fflush(stdout) != 0) {
                     csv_ok = 0;     /* SIGPIPE is ignored: keep measuring, TCP still works */
                     fprintf(stderr, "stdout closed (%s); CSV output stopped\n", strerror(errno));
@@ -1582,7 +1830,8 @@ int main(int argc, char **argv)
     struct io_state io;
     pthread_t io_tid;
     int io_started = 0;
-    char angle_fault[256] = {0};
+    char fault_msg[FAULT_MSG_LEN] = {0};    /* protective-stop message, handled after the loop */
+    int protect_latch = 0;                  /* 1 = write the latch file on the way out */
 
     io.server_fd = -1;
     for (int i = 0; i < TCP_MAX_CLIENTS; ++i) {
@@ -1598,6 +1847,25 @@ int main(int argc, char **argv)
     }
     uint16_t tcp_port = (uint16_t)port_arg;
     unsigned int freq_hz = (unsigned int)freq_arg;
+
+    /* Protection latch: refuse to start (before any PWM / GPIO access). */
+    {
+        char latch_reason[FAULT_MSG_LEN + 64U];
+        if (protect_latch_present(latch_reason, sizeof(latch_reason))) {
+            fprintf(stderr,
+                    "refusing to start: protection latch %s is set - a previous run stopped "
+                    "the excitation to protect the sensor.\n"
+                    "  reason : %s%s"
+                    "  release: check the excitation wiring / LEFT-RIGHT drivers, then delete "
+                    "the file (rm %s) and start again\n",
+                    PROTECT_LATCH_FILE,
+                    latch_reason[0] != '\0' ? latch_reason : "(latch file empty or unreadable)",
+                    (latch_reason[0] != '\0' &&
+                     latch_reason[strlen(latch_reason) - 1U] == '\n') ? "" : "\n",
+                    PROTECT_LATCH_FILE);
+            return EXIT_PROTECT;
+        }
+    }
 
     if (timing_init(freq_hz, ADS_DELAY_CODE) < 0)
         return EXIT_FAILURE;
@@ -1693,6 +1961,16 @@ int main(int argc, char **argv)
             (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us,
             ADS_DELAY_CODE, USE_REF5040 ? "REF5040" : "AVDD(ratiometric)",
             ADS_GAIN_CODE, CHANNEL_BATCH_PAIRS, (double)tm.stale_us / 1000000.0);
+    fprintf(stderr,
+            "protection: mid %.1f +/- %.1f mV, EXC if |vdiff| >= %.1f mV (%u reports -> stop + latch %s), "
+            "OPEN if |vdiff| >= %.1f mV (%u reports, %s) | channel mask 0x%X | "
+            "LEFT stuck after %u silent half periods\n",
+            (double)(MID_EXPECT_UV) / 1000.0, (double)(MID_TOL_UV) / 1000.0,
+            (double)(FAULT_DIFF_MIN_UV) / 1000.0, (unsigned int)(PROTECT_REPORTS),
+            PROTECT_LATCH_FILE,
+            (double)(AMP_OPEN_UV) / 1000.0, (unsigned int)(OPEN_REPORTS),
+            (OPEN_FAULT_EXITS) ? "exit" : "keep measuring",
+            (unsigned int)(CH_ENABLE_MASK), (unsigned int)(LEFT_FB_SILENT_HALF_PERIODS));
 
     if (start_io_thread(&io_tid, &io) < 0)
         return EXIT_FAILURE;
@@ -1707,7 +1985,6 @@ int main(int argc, char **argv)
     uint64_t pwm_epoch = 0;
     uint64_t missed_cycles = 0;
     uint64_t report_seq = 0;
-    unsigned int angle_over_count[2] = {0U, 0U};
     double ch1_vdiff_lpf_uv = 0.0, ch2_vdiff_lpf_uv = 0.0;
     int lpf_initialized = 0;
 
@@ -1748,7 +2025,7 @@ int main(int argc, char **argv)
 
         /* -------- 0b. ADC state unknown -> restore and verify --------- */
         if (adc_unknown && now >= adc_retry_at) {
-            angle_over_count[0] = angle_over_count[1] = 0U;
+            monitor_reset_counts();
             dbg_adc_restore++;
             if (adc_restore(selected_channel) == 0) {
                 adc_unknown = 0;
@@ -1810,8 +2087,30 @@ int main(int argc, char **argv)
                        "DRDY outside %llu..%llu us after the edge)\n",
                        (unsigned long long)dbg_tag_fail,
                        (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us);
-            if (stall_tag_fails >= ADC_STALL_TAG_FAILS)
+            if (stall_tag_fails >= ADC_STALL_TAG_FAILS) {
+                uint64_t silent_us = 0U;
+                if (left_fb_silent(drdy_us, &silent_us)) {
+                    /*
+                     * The ADC converts (START comes from GPIO18) but LEFT_FB
+                     * shows no edges: the LEFT output is stuck and the sensor
+                     * sees DC. Same handling as EXC: stop the excitation
+                     * immediately, latch, exit.
+                     */
+                    pwm_regs[PWM_CTL] = 0;
+                    peripheral_barrier();
+                    snprintf(fault_msg, sizeof(fault_msg),
+                             "ERR EXC_FAULT LEFT_STUCK no LEFT_FB edge for %llu us "
+                             "(limit %llu us, %u phase-tag failures); "
+                             "excitation stopped, latched; exiting\r\n",
+                             (unsigned long long)silent_us,
+                             (unsigned long long)((uint64_t)LEFT_FB_SILENT_HALF_PERIODS * tm.half_us),
+                             stall_tag_fails);
+                    protect_latch = 1;
+                    exit_code = EXIT_PROTECT;
+                    goto shutdown;
+                }
                 adc_note_stall("DRDY not following START");
+            }
             continue;
         }
         stall_tag_fails = 0U;
@@ -1927,7 +2226,7 @@ int main(int argc, char **argv)
             continue;
 
         if (channels[0].sample_count == 0 || channels[1].sample_count == 0) {
-            angle_over_count[0] = angle_over_count[1] = 0U;
+            monitor_reset_counts();
             rt_log("[frame-no-data] CH1=%u CH2=%u missed=%llu drdy_to=%llu tag_fail=%llu "
                    "late=%llu rdata=%llu unpaired=%llu pairs_ok=%llu\n",
                    channels[0].sample_count, channels[1].sample_count,
@@ -1955,32 +2254,72 @@ int main(int argc, char **argv)
         s.ch1_mdeg = s.ch1_uv / SENSOR_UV_PER_MDEG;
         s.ch2_mdeg = s.ch2_uv / SENSOR_UV_PER_MDEG;
 
-        /* Independent consecutive-report limits on raw angles (before LPF/fit). */
-        if (now - last_report > tm.stale_us)
-            angle_over_count[0] = angle_over_count[1] = 0U;
+        /*
+         * Mid-voltage monitor. (HIGH+LOW)/2 is independent of the tilt and
+         * must sit at the excitation mid voltage; the state is per report
+         * (not debounced) and decides whether the value is published as a
+         * number. The consecutive counters only gate the actions below.
+         */
+        s.ch1_mid_uv = code_to_uv((s.ch1_high + s.ch1_low) / 2);
+        s.ch2_mid_uv = code_to_uv((s.ch2_high + s.ch2_low) / 2);
+        s.ch1_state = classify_channel(0U, s.ch1_mid_uv, s.ch1_uv);
+        s.ch2_state = classify_channel(1U, s.ch2_mid_uv, s.ch2_uv);
 
-        const double angles[2] = {s.ch1_mdeg, s.ch2_mdeg};
+        if (now - last_report > tm.stale_us)
+            monitor_reset_counts();
+
+        const int states[2] = {s.ch1_state, s.ch2_state};
+        const int32_t mids_uv[2] = {s.ch1_mid_uv, s.ch2_mid_uv};
+        const int32_t vdiffs_uv[2] = {s.ch1_uv, s.ch2_uv};
+        int exc_trip = 0;
+        int open_trip = 0;
+
         for (unsigned int i = 0U; i < 2U; ++i) {
-            if (fabs(angles[i]) >= ANGLE_LIMIT_MDEG)
-                ++angle_over_count[i];
-            else
-                angle_over_count[i] = 0U;
+            if (states[i] == CH_STATE_EXC) {
+                if (++mon_exc_count[i] >= (unsigned int)(PROTECT_REPORTS))
+                    exc_trip = 1;
+            } else {
+                mon_exc_count[i] = 0U;
+            }
+
+            if (states[i] == CH_STATE_OPEN) {
+                if (++mon_open_count[i] >= (unsigned int)(OPEN_REPORTS)) {
+                    open_trip = 1;
+                    if (!mon_open_announced[i]) {
+                        mon_open_announced[i] = 1;
+                        rt_log("[MON] CH%u OPEN for %u reports (mid=%.3f mV vdiff=%.3f mV): "
+                               "channel reported invalid, measurement continues\n",
+                               i + 1U, mon_open_count[i],
+                               mids_uv[i] / 1000.0, vdiffs_uv[i] / 1000.0);
+                    }
+                }
+            } else {
+                mon_open_count[i] = 0U;
+                if (states[i] == CH_STATE_OK && mon_open_announced[i]) {
+                    mon_open_announced[i] = 0;
+                    rt_log("[MON] CH%u back to normal (mid=%.3f mV vdiff=%.3f mV)\n",
+                           i + 1U, mids_uv[i] / 1000.0, vdiffs_uv[i] / 1000.0);
+                }
+            }
         }
 
-        if (angle_over_count[0] >= ANGLE_LIMIT_REPORTS ||
-            angle_over_count[1] >= ANGLE_LIMIT_REPORTS) {
-            const char *fault_ch = angle_over_count[0] >= ANGLE_LIMIT_REPORTS
-                ? (angle_over_count[1] >= ANGLE_LIMIT_REPORTS ? "CH1+CH2" : "CH1")
-                : "CH2";
+        if (exc_trip) {
             /* Stop excitation immediately, before any potentially slow I/O. */
             pwm_regs[PWM_CTL] = 0;
             peripheral_barrier();
-            snprintf(angle_fault, sizeof(angle_fault),
-                     "ERR ANGLE_LIMIT %s CH1=%.3f mdeg CH2=%.3f mdeg "
-                     "count=%u/%u limit=%.0f mdeg; exiting\r\n",
-                     fault_ch, s.ch1_mdeg, s.ch2_mdeg,
-                     angle_over_count[0], angle_over_count[1], ANGLE_LIMIT_MDEG);
-            exit_code = EXIT_FAILURE;
+            format_fault_message(fault_msg, sizeof(fault_msg), "EXC_FAULT", &s,
+                                 "excitation stopped, latched; exiting");
+            protect_latch = 1;
+            exit_code = EXIT_PROTECT;
+            goto shutdown;
+        }
+        if ((OPEN_FAULT_EXITS) && open_trip) {
+            /* Optional: OPEN also stops the excitation, but leaves no latch. */
+            pwm_regs[PWM_CTL] = 0;
+            peripheral_barrier();
+            format_fault_message(fault_msg, sizeof(fault_msg), "SENSOR_OPEN", &s,
+                                 "excitation stopped; exiting");
+            exit_code = EXIT_PROTECT;
             goto shutdown;
         }
 
@@ -2043,12 +2382,25 @@ shutdown:
     log_deferred = 0;
     log_drain();            /* anything queued after the I/O thread's last tick */
 
-    /* I/O thread has stopped: main now owns the TCP client sockets. */
-    if (angle_fault[0] != '\0') {
-        fputs(angle_fault, stderr);
+    /*
+     * Protective stop: the excitation is already off. Latch first (a failed
+     * write does not change the exit code), then tell stderr and the clients.
+     * I/O thread has stopped: main now owns the TCP client sockets.
+     */
+    if (protect_latch) {
+        if (protect_latch_write(fault_msg) < 0)
+            fprintf(stderr, "WARNING: cannot write protection latch %s (%s); "
+                            "restart is NOT blocked\n",
+                    PROTECT_LATCH_FILE, strerror(errno));
+        else
+            fprintf(stderr, "protection latch written: %s (delete it to allow a restart)\n",
+                    PROTECT_LATCH_FILE);
+    }
+    if (fault_msg[0] != '\0') {
+        fputs(fault_msg, stderr);
         for (int i = 0; i < TCP_MAX_CLIENTS; ++i) {
             if (io.clients[i].fd >= 0)
-                send_all_nonblocking(io.clients[i].fd, angle_fault, strlen(angle_fault));
+                send_all_nonblocking(io.clients[i].fd, fault_msg, strlen(fault_msg));
         }
     }
     for (int i = 0; i < TCP_MAX_CLIENTS; ++i)
