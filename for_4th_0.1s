@@ -77,6 +77,15 @@
  *     (TCP #deg? / #vol? answer OPEN or FAULT for it, CSV prints nan).
  *     New TCP command #mid? (always numeric). On a protective exit the
  *     connected clients get one "ERR EXC_FAULT ..." / "ERR SENSOR_OPEN ..." line.
+ *
+ * Gain parameters (this revision):
+ *   - Per-channel gain correction as runtime parameters:
+ *       argv[3] = ch1_gain, argv[4] = ch2_gain (default 1.0 each).
+ *     gain = slope of (nominal-converted output) / (true angle) from the
+ *     calibration, e.g. 1.12706. Angle = voltage / (400 uV/mdeg * gain).
+ *     Only the angle conversion (#deg?, CSV) uses it; #vol?, #mid? and the
+ *     protection monitor work on voltages and are not affected.
+ *   - PROTECT_REPORTS default is 8 (about 0.8-0.9 s at 1 kHz).
  */
 
 #define _GNU_SOURCE
@@ -309,8 +318,16 @@
 
 #define ADS_CODE_FS        8388608LL
 
-/* 1 degree = 400 mV = 400 uV/mdeg */
+/*
+ * Nominal sensitivity: 1 degree = 400 mV = 400 uV/mdeg. The per-channel gain
+ * correction (ch1_gain, ch2_gain; argv[3], argv[4]) multiplies this value.
+ */
+#ifndef SENSOR_UV_PER_MDEG
 #define SENSOR_UV_PER_MDEG 400.0
+#endif
+#define CH_GAIN_DEFAULT   1.0
+#define CH_GAIN_MIN       0.5
+#define CH_GAIN_MAX       2.0
 
 #define DT_ROOT            "/proc/device-tree"
 
@@ -447,6 +464,14 @@ static unsigned int stall_tag_fails;
 static unsigned int mon_exc_count[2];   /* consecutive EXC reports per channel */
 static unsigned int mon_open_count[2];  /* consecutive OPEN reports per channel */
 static int mon_open_announced[2];       /* OPEN has been logged, recovery not yet */
+
+/*
+ * Per-channel gain correction and the resulting sensitivity [uV/mdeg]
+ * (= SENSOR_UV_PER_MDEG * gain). Set once in main before the threads start.
+ */
+static double ch1_gain = CH_GAIN_DEFAULT;
+static double ch2_gain = CH_GAIN_DEFAULT;
+static double sens_uv_per_mdeg[2] = { SENSOR_UV_PER_MDEG, SENSOR_UV_PER_MDEG };
 
 static const unsigned int ads_delay_us[8] = { 0, 50, 59, 67, 85, 119, 189, 328 };
 
@@ -1539,7 +1564,7 @@ static void format_channel_value(char *out, size_t size, int state,
 }
 
 /*
- * #deg? : Raw angle [mdeg], without LPF/fit/offset
+ * #deg? : Raw angle [mdeg] = voltage / (400 uV/mdeg * chN_gain), without LPF/fit/offset
  * #vol? : Raw voltage [mV], without LPF
  *         A channel that is not OK answers OPEN or FAULT instead of a number,
  *         e.g. "CH1=OPEN,CH2=-4.812 mdeg".
@@ -1821,6 +1846,18 @@ static int parse_ulong(const char *text, unsigned long min, unsigned long max,
     return 0;
 }
 
+static int parse_double(const char *text, double min, double max, double *out)
+{
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0' || !isfinite(value) ||
+        value < min || value > max)
+        return -1;
+    *out = value;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     unsigned long port_arg = DEFAULT_TCP_PORT;
@@ -1840,11 +1877,20 @@ int main(int argc, char **argv)
     }
 
     if ((argc > 1 && parse_ulong(argv[1], 1UL, 65535UL, &port_arg) < 0) ||
-        (argc > 2 && parse_ulong(argv[2], FREQ_MIN_HZ, FREQ_MAX_HZ, &freq_arg) < 0)) {
-        fprintf(stderr, "usage: %s [tcp_port 1..65535] [freq_hz %u..%u]\n",
-                argv[0], FREQ_MIN_HZ, FREQ_MAX_HZ);
+        (argc > 2 && parse_ulong(argv[2], FREQ_MIN_HZ, FREQ_MAX_HZ, &freq_arg) < 0) ||
+        (argc > 3 && parse_double(argv[3], CH_GAIN_MIN, CH_GAIN_MAX, &ch1_gain) < 0) ||
+        (argc > 4 && parse_double(argv[4], CH_GAIN_MIN, CH_GAIN_MAX, &ch2_gain) < 0) ||
+        argc > 5) {
+        fprintf(stderr, "usage: %s [tcp_port 1..65535] [freq_hz %u..%u] "
+                        "[ch1_gain %.1f..%.1f] [ch2_gain %.1f..%.1f]\n"
+                        "  gain default %.1f; angle = voltage / (%.1f uV/mdeg * gain)\n",
+                argv[0], FREQ_MIN_HZ, FREQ_MAX_HZ,
+                CH_GAIN_MIN, CH_GAIN_MAX, CH_GAIN_MIN, CH_GAIN_MAX,
+                CH_GAIN_DEFAULT, (double)(SENSOR_UV_PER_MDEG));
         return EXIT_FAILURE;
     }
+    sens_uv_per_mdeg[0] = (double)(SENSOR_UV_PER_MDEG) * ch1_gain;
+    sens_uv_per_mdeg[1] = (double)(SENSOR_UV_PER_MDEG) * ch2_gain;
     uint16_t tcp_port = (uint16_t)port_arg;
     unsigned int freq_hz = (unsigned int)freq_arg;
 
@@ -1961,6 +2007,10 @@ int main(int argc, char **argv)
             (unsigned long long)tm.dt_min_us, (unsigned long long)tm.dt_max_us,
             ADS_DELAY_CODE, USE_REF5040 ? "REF5040" : "AVDD(ratiometric)",
             ADS_GAIN_CODE, CHANNEL_BATCH_PAIRS, (double)tm.stale_us / 1000000.0);
+    fprintf(stderr, "gain: ch1_gain=%.5f ch2_gain=%.5f -> sensitivity CH1 %.3f, CH2 %.3f uV/mdeg "
+                    "(nominal %.1f)\n",
+            ch1_gain, ch2_gain, sens_uv_per_mdeg[0], sens_uv_per_mdeg[1],
+            (double)(SENSOR_UV_PER_MDEG));
     fprintf(stderr,
             "protection: mid %.1f +/- %.1f mV, EXC if |vdiff| >= %.1f mV (%u reports -> stop + latch %s), "
             "OPEN if |vdiff| >= %.1f mV (%u reports, %s) | channel mask 0x%X | "
@@ -2251,8 +2301,8 @@ int main(int argc, char **argv)
 
         s.ch1_uv = code_to_uv(ch1_vdiff_avg);
         s.ch2_uv = code_to_uv(ch2_vdiff_avg);
-        s.ch1_mdeg = s.ch1_uv / SENSOR_UV_PER_MDEG;
-        s.ch2_mdeg = s.ch2_uv / SENSOR_UV_PER_MDEG;
+        s.ch1_mdeg = s.ch1_uv / sens_uv_per_mdeg[0];
+        s.ch2_mdeg = s.ch2_uv / sens_uv_per_mdeg[1];
 
         /*
          * Mid-voltage monitor. (HIGH+LOW)/2 is independent of the tilt and
@@ -2335,8 +2385,8 @@ int main(int argc, char **argv)
         }
         s.ch1_lpf_uv = ch1_vdiff_lpf_uv;
         s.ch2_lpf_uv = ch2_vdiff_lpf_uv;
-        s.ch1_lpf_mdeg = fit_angle_mdeg(ch1_vdiff_lpf_uv / SENSOR_UV_PER_MDEG);
-        s.ch2_lpf_mdeg = fit_angle_mdeg(ch2_vdiff_lpf_uv / SENSOR_UV_PER_MDEG);
+        s.ch1_lpf_mdeg = fit_angle_mdeg(ch1_vdiff_lpf_uv / sens_uv_per_mdeg[0]);
+        s.ch2_lpf_mdeg = fit_angle_mdeg(ch2_vdiff_lpf_uv / sens_uv_per_mdeg[1]);
 
         s.publish_us = now;
         s.elapsed_s = (double)(now - pwm_epoch) / 1000000.0;
